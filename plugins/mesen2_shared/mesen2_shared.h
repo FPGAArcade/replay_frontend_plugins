@@ -4,13 +4,7 @@
 
 #pragma once
 
-#include <flowi/arena/arena.h>
-#include "replay/emu_plugin.h"
-#include <flowi/core/log_macros.h>
-#include "replay/plugin_info.h"
-#include <flowi/core/log_macros.h>
-#include <flowi/string/string.h>
-#include <flowi/core/types.h>
+#include <replay/core_abi.h>
 
 #include "Core/Shared/Audio/SoundMixer.h"
 #include "Core/Shared/BaseControlDevice.h"
@@ -25,46 +19,74 @@
 #include "Utilities/SimpleLock.h"
 #include "Utilities/VirtualFile.h"
 
+#include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <iterator>
 #include <memory>
+#include <new>
+#include <optional>
+#include <string>
 #include <vector>
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// FrameCaptureRenderer - Captures rendered frames from Mesen2 with R/B channel swap for SDL compatibility
+// Host logging helper via "replay.log.v1"
+
+struct Mesen2Log {
+    const RpHost* host = nullptr;
+    const RpLogServiceV1* service = nullptr;
+
+    static Mesen2Log from_host(const RpHost* host) {
+        const RpLogServiceV1* svc = (const RpLogServiceV1*)rp_host_get_service(host, RP_LOG_SERVICE_V1);
+        if (!svc || svc->size < (uint32_t)sizeof(RpLogServiceV1)) {
+            svc = nullptr;
+        }
+        return { host, svc };
+    }
+
+    void write(RpLogLevel level, const char* fmt, ...) const {
+        if (!host || !fmt) {
+            return;
+        }
+        if (!service || !service->log) {
+            return;
+        }
+        char buf[512];
+        va_list args;
+        va_start(args, fmt);
+        int n = vsnprintf(buf, sizeof(buf), fmt, args);
+        va_end(args);
+        if (n <= 0) {
+            return;
+        }
+        uint64_t len = (uint64_t)n < sizeof(buf) ? (uint64_t)n : (uint64_t)(sizeof(buf) - 1);
+        service->log(host->ctx, (uint32_t)level, buf, len);
+    }
+};
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// FrameCaptureRenderer - Captures rendered XRGB8888 frames from Mesen2
 
 class Mesen2FrameCaptureRenderer : public IRenderingDevice {
   public:
     Mesen2FrameCaptureRenderer(Emulator* emu, uint32_t default_width, uint32_t default_height)
         : _emu(emu), _writeWidth(default_width), _writeHeight(default_height), _readWidth(default_width),
           _readHeight(default_height) {
-        _writeBuffer.resize(default_width * default_height);
-        _readBuffer.resize(default_width * default_height);
-        memset(_writeBuffer.data(), 0, _writeBuffer.size() * sizeof(uint32_t));
-        memset(_readBuffer.data(), 0, _readBuffer.size() * sizeof(uint32_t));
+        _writeBuffer.resize((size_t)default_width * default_height, 0);
+        _readBuffer.resize((size_t)default_width * default_height, 0);
         _emu->GetVideoRenderer()->RegisterRenderingDevice(this);
     }
 
     ~Mesen2FrameCaptureRenderer() override {}
 
     void UpdateFrame(RenderedFrame& frame) override {
-        size_t frameSize = frame.Width * frame.Height;
+        size_t frameSize = (size_t)frame.Width * frame.Height;
         auto lock = _frameLock.AcquireSafe();
         if (_writeBuffer.size() < frameSize) {
             _writeBuffer.resize(frameSize);
         }
-        // Swap R and B channels: Mesen2 outputs ARGB, SDL expects ABGR
-        const uint32_t* src = static_cast<const uint32_t*>(frame.FrameBuffer);
-        uint32_t* dst = _writeBuffer.data();
-        for (size_t i = 0; i < frameSize; i++) {
-            uint32_t pixel = src[i];
-            uint32_t a = pixel & 0xFF000000;
-            uint32_t r = (pixel >> 16) & 0xFF;
-            uint32_t g = pixel & 0x0000FF00;
-            uint32_t b = pixel & 0xFF;
-            dst[i] = a | (b << 16) | g | r;
-        }
+        // Mesen2 outputs native uint32_t 0xAARRGGBB which matches RP_CORE_PIXEL_XRGB8888.
+        memcpy(_writeBuffer.data(), frame.FrameBuffer, frameSize * sizeof(uint32_t));
         _writeWidth = frame.Width;
         _writeHeight = frame.Height;
         _newFrameReady = true;
@@ -72,7 +94,8 @@ class Mesen2FrameCaptureRenderer : public IRenderingDevice {
 
     void ClearFrame() override {
         auto lock = _frameLock.AcquireSafe();
-        memset(_writeBuffer.data(), 0, _writeBuffer.size() * sizeof(uint32_t));
+        size_t frameSize = (size_t)_writeWidth * _writeHeight;
+        _writeBuffer.assign(frameSize, 0);
         _newFrameReady = true;
     }
 
@@ -120,64 +143,37 @@ class Mesen2FrameCaptureRenderer : public IRenderingDevice {
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Mesen2AudioCaptureDevice - Captures audio samples from Mesen2 for the frontend
-//
-// Audio flow:
-// 1. Mesen2 calls PlayBuffer() with int16_t samples from its audio thread
-// 2. We convert to float and store in the write buffer
-// 3. On frame boundary (ProcessEndOfFrame), we swap buffers
-// 4. Frontend reads from the read buffer via GetAudioBuffer()
 
 class Mesen2AudioCaptureDevice : public IAudioDevice {
   public:
-    static constexpr uint32_t MAX_SAMPLES_PER_FRAME = 2048; // ~1 frame at 48kHz/60fps = ~800 samples
+    static constexpr uint32_t MAX_SAMPLES_PER_FRAME = 2048;
 
     Mesen2AudioCaptureDevice() {
-        _writeBuffer.reserve(MAX_SAMPLES_PER_FRAME * 2); // Stereo
+        _writeBuffer.reserve(MAX_SAMPLES_PER_FRAME * 2);
         _readBuffer.reserve(MAX_SAMPLES_PER_FRAME * 2);
     }
 
     void PlayBuffer(int16_t* buffer, uint32_t sampleCount, uint32_t sampleRate, bool isStereo) override {
-        (void)sampleRate; // We report 48kHz to frontend, Mesen2 typically outputs at this rate
+        (void)sampleRate;
 
         auto lock = _audioLock.AcquireSafe();
-
-        // Calculate output size (always stereo)
         uint32_t outputSamples = sampleCount * 2;
-
-        // Ensure we have space (grow if needed, but cap to avoid runaway)
         if (_writeBuffer.size() + outputSamples > MAX_SAMPLES_PER_FRAME * 4) {
-            // Buffer overflow - drop oldest samples
             _writeBuffer.clear();
         }
-
-        // Convert int16_t [-32768, 32767] to float [-1.0, 1.0]
-        // Output is always interleaved stereo
-        if (isStereo) {
-            for (uint32_t i = 0; i < sampleCount * 2; i++) {
-                _writeBuffer.push_back(static_cast<float>(buffer[i]) / 32768.0f);
-            }
-        } else {
-            // Mono input - duplicate each sample for L/R channels
-            for (uint32_t i = 0; i < sampleCount; i++) {
-                float sample = static_cast<float>(buffer[i]) / 32768.0f;
-                _writeBuffer.push_back(sample); // Left
-                _writeBuffer.push_back(sample); // Right
-            }
-        }
+        appendSamples(buffer, sampleCount, isStereo);
     }
 
     void Stop() override {
+        // Only clear _writeBuffer: _readBuffer is owned by the frontend thread between SwapBuffers() calls.
         auto lock = _audioLock.AcquireSafe();
         _writeBuffer.clear();
-        _readBuffer.clear();
     }
 
     void Pause() override {}
 
     void ProcessEndOfFrame() override {
-        // NOTE: SoundMixer calls this after every PlayBuffer() call, which would
-        // clear our buffer immediately. We make this a no-op and use SwapBuffers()
-        // instead, which is called explicitly by our frontend at frame boundaries.
+        // SoundMixer invokes this after every PlayBuffer(); buffers are swapped explicitly in mesen2_run_frame().
     }
 
     std::string GetAvailableDevices() override {
@@ -192,10 +188,7 @@ class Mesen2AudioCaptureDevice : public IAudioDevice {
         return {};
     }
 
-    // Frontend access methods - call SwapBuffers() first, then read from the buffer
-
     void SwapBuffers() {
-        // Swap buffers at frame boundary - called by frontend, not by SoundMixer
         auto lock = _audioLock.AcquireSafe();
         std::swap(_readBuffer, _writeBuffer);
         _writeBuffer.clear();
@@ -206,154 +199,103 @@ class Mesen2AudioCaptureDevice : public IAudioDevice {
     }
 
     uint32_t GetAudioFrameCount() const {
-        // Frame count = total samples / channels (2 for stereo)
         return static_cast<uint32_t>(_readBuffer.size() / 2);
     }
 
   private:
+    void appendSamples(const int16_t* buffer, uint32_t sampleCount, bool isStereo) {
+        if (isStereo) {
+            for (uint32_t i = 0; i < sampleCount * 2; i++) {
+                _writeBuffer.push_back(static_cast<float>(buffer[i]) / 32768.0f);
+            }
+            return;
+        }
+        for (uint32_t i = 0; i < sampleCount; i++) {
+            float sample = static_cast<float>(buffer[i]) / 32768.0f;
+            _writeBuffer.push_back(sample);
+            _writeBuffer.push_back(sample);
+        }
+    }
+
     SimpleLock _audioLock;
     std::vector<float> _writeBuffer;
     std::vector<float> _readBuffer;
 };
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// The Actions each console's controller reads, labelled with its own button names. Entry i drives button bit i of
-// Mesen2's controller for that console, so a table is both what get_info declares and how input is fed.
+// Mesen2InputProvider - Maps RpCoreInputState to Mesen2 controller input
 
-struct Mesen2DigitalActions {
-    const RpEmuDigitalActionLabel* actions;
-    uint32_t count;
+struct Mesen2ButtonMap {
+    uint8_t bit;
+    RpCoreDigitalAction action;
 };
 
-static const RpEmuDigitalActionLabel s_mesen2_nes_actions[] = {
-    { RpDigitalAction_Up, "Up" },
-    { RpDigitalAction_Down, "Down" },
-    { RpDigitalAction_Left, "Left" },
-    { RpDigitalAction_Right, "Right" },
-    { RpDigitalAction_Start, "Start" },
-    { RpDigitalAction_Select, "Select" },
-    { RpDigitalAction_Secondary, "B" },
-    { RpDigitalAction_Action, "A" },
+struct Mesen2ButtonTable {
+    const Mesen2ButtonMap* entries;
+    size_t count;
 };
 
-static const RpEmuDigitalActionLabel s_mesen2_snes_actions[] = {
-    { RpDigitalAction_Action, "A" },
-    { RpDigitalAction_Secondary, "B" },
-    { RpDigitalAction_Third, "X" },
-    { RpDigitalAction_Fourth, "Y" },
-    { RpDigitalAction_ShoulderL, "L" },
-    { RpDigitalAction_ShoulderR, "R" },
-    { RpDigitalAction_Select, "Select" },
-    { RpDigitalAction_Start, "Start" },
-    { RpDigitalAction_Up, "Up" },
-    { RpDigitalAction_Down, "Down" },
-    { RpDigitalAction_Left, "Left" },
-    { RpDigitalAction_Right, "Right" },
-};
+inline Mesen2ButtonTable mesen2_button_table(ConsoleType console_type) {
+    static constexpr Mesen2ButtonMap kNesGb[] = {
+        { 0, RP_CORE_DIGITAL_UP },        { 1, RP_CORE_DIGITAL_DOWN },   { 2, RP_CORE_DIGITAL_LEFT },
+        { 3, RP_CORE_DIGITAL_RIGHT },     { 4, RP_CORE_DIGITAL_START },  { 5, RP_CORE_DIGITAL_SELECT },
+        { 6, RP_CORE_DIGITAL_SECONDARY }, { 7, RP_CORE_DIGITAL_ACTION },
+    };
+    static constexpr Mesen2ButtonMap kSnes[] = {
+        { 0, RP_CORE_DIGITAL_ACTION }, { 1, RP_CORE_DIGITAL_SECONDARY },  { 2, RP_CORE_DIGITAL_THIRD },
+        { 3, RP_CORE_DIGITAL_FOURTH }, { 4, RP_CORE_DIGITAL_SHOULDER_L }, { 5, RP_CORE_DIGITAL_SHOULDER_R },
+        { 6, RP_CORE_DIGITAL_SELECT }, { 7, RP_CORE_DIGITAL_START },      { 8, RP_CORE_DIGITAL_UP },
+        { 9, RP_CORE_DIGITAL_DOWN },   { 10, RP_CORE_DIGITAL_LEFT },      { 11, RP_CORE_DIGITAL_RIGHT },
+    };
+    static constexpr Mesen2ButtonMap kGba[] = {
+        { 0, RP_CORE_DIGITAL_UP },         { 1, RP_CORE_DIGITAL_DOWN },   { 2, RP_CORE_DIGITAL_LEFT },
+        { 3, RP_CORE_DIGITAL_RIGHT },      { 4, RP_CORE_DIGITAL_START },  { 5, RP_CORE_DIGITAL_SELECT },
+        { 6, RP_CORE_DIGITAL_SECONDARY },  { 7, RP_CORE_DIGITAL_ACTION }, { 8, RP_CORE_DIGITAL_SHOULDER_L },
+        { 9, RP_CORE_DIGITAL_SHOULDER_R },
+    };
+    static constexpr Mesen2ButtonMap kSms[] = {
+        { 0, RP_CORE_DIGITAL_UP },    { 1, RP_CORE_DIGITAL_DOWN },      { 2, RP_CORE_DIGITAL_LEFT },
+        { 3, RP_CORE_DIGITAL_RIGHT }, { 4, RP_CORE_DIGITAL_SECONDARY }, { 5, RP_CORE_DIGITAL_ACTION },
+        { 6, RP_CORE_DIGITAL_START },
+    };
+    static constexpr Mesen2ButtonMap kPce[] = {
+        { 0, RP_CORE_DIGITAL_UP },     { 1, RP_CORE_DIGITAL_DOWN },      { 2, RP_CORE_DIGITAL_LEFT },
+        { 3, RP_CORE_DIGITAL_RIGHT },  { 4, RP_CORE_DIGITAL_SELECT },    { 5, RP_CORE_DIGITAL_START },
+        { 6, RP_CORE_DIGITAL_ACTION }, { 7, RP_CORE_DIGITAL_SECONDARY },
+    };
+    static constexpr Mesen2ButtonMap kWs[] = {
+        { 0, RP_CORE_DIGITAL_UP },         { 1, RP_CORE_DIGITAL_DOWN },       { 2, RP_CORE_DIGITAL_LEFT },
+        { 3, RP_CORE_DIGITAL_RIGHT },      { 4, RP_CORE_DIGITAL_FOURTH },     { 5, RP_CORE_DIGITAL_THIRD },
+        { 6, RP_CORE_DIGITAL_SHOULDER_L }, { 7, RP_CORE_DIGITAL_SHOULDER_R }, { 8, RP_CORE_DIGITAL_SELECT },
+        { 9, RP_CORE_DIGITAL_START },      { 10, RP_CORE_DIGITAL_SECONDARY }, { 11, RP_CORE_DIGITAL_ACTION },
+    };
 
-// Game Boy and Game Boy Color.
-static const RpEmuDigitalActionLabel s_mesen2_gb_actions[] = {
-    { RpDigitalAction_Up, "Up" },
-    { RpDigitalAction_Down, "Down" },
-    { RpDigitalAction_Left, "Left" },
-    { RpDigitalAction_Right, "Right" },
-    { RpDigitalAction_Start, "Start" },
-    { RpDigitalAction_Select, "Select" },
-    { RpDigitalAction_Secondary, "B" },
-    { RpDigitalAction_Action, "A" },
-};
+    struct ConsoleTable {
+        ConsoleType type;
+        const Mesen2ButtonMap* entries;
+        size_t count;
+    };
+    static constexpr ConsoleTable kTables[] = {
+        { ConsoleType::Nes, kNesGb, sizeof(kNesGb) / sizeof(kNesGb[0]) },
+        { ConsoleType::Gameboy, kNesGb, sizeof(kNesGb) / sizeof(kNesGb[0]) },
+        { ConsoleType::Snes, kSnes, sizeof(kSnes) / sizeof(kSnes[0]) },
+        { ConsoleType::Gba, kGba, sizeof(kGba) / sizeof(kGba[0]) },
+        { ConsoleType::Sms, kSms, sizeof(kSms) / sizeof(kSms[0]) },
+        { ConsoleType::PcEngine, kPce, sizeof(kPce) / sizeof(kPce[0]) },
+        { ConsoleType::Ws, kWs, sizeof(kWs) / sizeof(kWs[0]) },
+    };
 
-static const RpEmuDigitalActionLabel s_mesen2_gba_actions[] = {
-    { RpDigitalAction_Up, "Up" },
-    { RpDigitalAction_Down, "Down" },
-    { RpDigitalAction_Left, "Left" },
-    { RpDigitalAction_Right, "Right" },
-    { RpDigitalAction_Start, "Start" },
-    { RpDigitalAction_Select, "Select" },
-    { RpDigitalAction_Secondary, "B" },
-    { RpDigitalAction_Action, "A" },
-    { RpDigitalAction_ShoulderL, "L" },
-    { RpDigitalAction_ShoulderR, "R" },
-};
-
-// Master System and Game Gear; Mesen2 calls buttons 1 and 2 B and A.
-static const RpEmuDigitalActionLabel s_mesen2_sms_actions[] = {
-    { RpDigitalAction_Up, "Up" },
-    { RpDigitalAction_Down, "Down" },
-    { RpDigitalAction_Left, "Left" },
-    { RpDigitalAction_Right, "Right" },
-    { RpDigitalAction_Secondary, "1" },
-    { RpDigitalAction_Action, "2" },
-    { RpDigitalAction_Start, "Pause" },
-};
-
-// PC Engine and TurboGrafx-16.
-static const RpEmuDigitalActionLabel s_mesen2_pce_actions[] = {
-    { RpDigitalAction_Up, "Up" },
-    { RpDigitalAction_Down, "Down" },
-    { RpDigitalAction_Left, "Left" },
-    { RpDigitalAction_Right, "Right" },
-    { RpDigitalAction_Select, "Select" },
-    { RpDigitalAction_Start, "Run" },
-    { RpDigitalAction_Action, "I" },
-    { RpDigitalAction_Secondary, "II" },
-};
-
-// WonderSwan and WonderSwan Color: the X pad on the d-pad, the Y pad on the other face and shoulder buttons.
-static const RpEmuDigitalActionLabel s_mesen2_ws_actions[] = {
-    { RpDigitalAction_Up, "X1" },
-    { RpDigitalAction_Down, "X3" },
-    { RpDigitalAction_Left, "X4" },
-    { RpDigitalAction_Right, "X2" },
-    { RpDigitalAction_Fourth, "Y1" },
-    { RpDigitalAction_Third, "Y3" },
-    { RpDigitalAction_ShoulderL, "Y4" },
-    { RpDigitalAction_ShoulderR, "Y2" },
-    { RpDigitalAction_Select, "Sound" },
-    { RpDigitalAction_Start, "Start" },
-    { RpDigitalAction_Secondary, "B" },
-    { RpDigitalAction_Action, "A" },
-};
-
-///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-
-inline Mesen2DigitalActions mesen2_digital_actions(ConsoleType console_type) {
-    switch (console_type) {
-        case ConsoleType::Nes:
-            return { s_mesen2_nes_actions, (uint32_t)std::size(s_mesen2_nes_actions) };
-        case ConsoleType::Snes:
-            return { s_mesen2_snes_actions, (uint32_t)std::size(s_mesen2_snes_actions) };
-        case ConsoleType::Gameboy:
-            return { s_mesen2_gb_actions, (uint32_t)std::size(s_mesen2_gb_actions) };
-        case ConsoleType::Gba:
-            return { s_mesen2_gba_actions, (uint32_t)std::size(s_mesen2_gba_actions) };
-        case ConsoleType::Sms:
-            return { s_mesen2_sms_actions, (uint32_t)std::size(s_mesen2_sms_actions) };
-        case ConsoleType::PcEngine:
-            return { s_mesen2_pce_actions, (uint32_t)std::size(s_mesen2_pce_actions) };
-        case ConsoleType::Ws:
-            return { s_mesen2_ws_actions, (uint32_t)std::size(s_mesen2_ws_actions) };
+    for (const ConsoleTable& entry : kTables) {
+        if (entry.type == console_type) {
+            return { entry.entries, entry.count };
+        }
     }
-    return {};
+    return { nullptr, 0 };
 }
-
-///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-
-// The capabilities and Actions every Mesen2 plugin reports; the rest of RpEmuInfo is the plugin's own.
-inline void mesen2_get_info_common(RpEmuInfo* info, ConsoleType console_type) {
-    const Mesen2DigitalActions declared = mesen2_digital_actions(console_type);
-    info->capabilities = RpEmuCapability_SoftReset | RpEmuCapability_HardReset;
-    info->digital_actions = declared.actions;
-    info->digital_action_count = declared.count;
-}
-
-///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// Mesen2InputProvider - Feeds Replay's Port 1 to Mesen2's first controller through the console's Action table
 
 class Mesen2InputProvider : public IInputProvider {
   public:
-    Mesen2InputProvider(Emulator* emu, ConsoleType console_type)
-        : _emu(emu), _actions(mesen2_digital_actions(console_type)), _input(nullptr) {
+    Mesen2InputProvider(Emulator* emu, ConsoleType console_type) : _emu(emu), _consoleType(console_type) {
         _emu->RegisterInputProvider(this);
     }
 
@@ -361,32 +303,51 @@ class Mesen2InputProvider : public IInputProvider {
         _emu->UnregisterInputProvider(this);
     }
 
-    void SetInputState(const RpEmuInputState* input) {
-        _input = input;
+    void SetInputState(const RpCoreInputState* input) {
+        if (!input) {
+            return;
+        }
+        auto lock = _inputLock.AcquireSafe();
+        _input = *input;
     }
 
     bool SetInput(BaseControlDevice* device) override {
-        if (!_input || !device) {
+        if (!device) {
             return false;
         }
-
-        // Only the first controller is fed for now.
-        if (device->GetPort() != 0) {
+        uint8_t port = device->GetPort();
+        if (port >= RP_CORE_MAX_PORTS) {
+            return false;
+        }
+        Mesen2ButtonTable table = mesen2_button_table(_consoleType);
+        if (!table.entries) {
+            return false;
+        }
+        std::optional<RpCorePortInput> portInput = snapshotPort(port);
+        if (!portInput) {
             return false;
         }
 
         device->ClearState();
-        const RpEmuPortInput& port = _input->ports[0];
-        for (uint32_t bit = 0; bit < _actions.count; bit++) {
-            device->SetBitValue(bit, port.digital[_actions.actions[bit].action]);
+        for (size_t i = 0; i < table.count; i++) {
+            device->SetBitValue(table.entries[i].bit, portInput->digital[table.entries[i].action]);
         }
         return true;
     }
 
   private:
+    std::optional<RpCorePortInput> snapshotPort(uint8_t port) {
+        auto lock = _inputLock.AcquireSafe();
+        if (!_input) {
+            return std::nullopt;
+        }
+        return _input->ports[port];
+    }
+
     Emulator* _emu;
-    Mesen2DigitalActions _actions;
-    const RpEmuInputState* _input;
+    ConsoleType _consoleType;
+    SimpleLock _inputLock;
+    std::optional<RpCoreInputState> _input;
 };
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -401,7 +362,6 @@ struct Mesen2SystemInfo {
     uint32_t default_height;
     float default_fps;
     CpuType cpu_type;
-    // Visible area (for overscan handling)
     uint32_t visible_x;
     uint32_t visible_y;
     uint32_t visible_width;
@@ -412,120 +372,26 @@ struct Mesen2SystemInfo {
 // Mesen2CoreBase - Common state for all Mesen2-based cores
 
 struct Mesen2CoreBase {
-    FlArena* arena;
+    Mesen2Log log;
     std::unique_ptr<Emulator> emulator;
     std::unique_ptr<Mesen2FrameCaptureRenderer> renderer;
     std::unique_ptr<Mesen2AudioCaptureDevice> audioDevice;
     std::unique_ptr<Mesen2InputProvider> inputProvider;
-    RpEmuLifecycleState state;
-    RpVideoSpec video_spec;
-    FlString rom_path;
-    CpuType cpu_type; // Stored for timing info lookup
+    RpCoreState state = RP_CORE_STATE_IDLE;
+    RpCoreVideoSpec video_spec = {};
+    std::string rom_path;
+    CpuType cpu_type = CpuType::Nes;
 };
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Common helper functions for Mesen2 cores
-
-inline Mesen2CoreBase* mesen2_create_core(FlArena* arena, const Mesen2SystemInfo& info, const char* log_name) {
-    fl_log_info("Creating Mesen2 %s core", log_name);
-
-    Mesen2CoreBase* core = (Mesen2CoreBase*)arena_alloc_raw_zero(arena, sizeof(Mesen2CoreBase), alignof(Mesen2CoreBase));
-    core->arena = arena;
-    core->state = RpEmuLifecycleState_Idle;
-    core->cpu_type = info.cpu_type;
-
-    try {
-        // Set up home folder for Mesen2
-        const char* home = getenv("HOME");
-        if (home) {
-            char mesen_home[512];
-            snprintf(mesen_home, sizeof(mesen_home), "%s/.replay2/system/mesen2", home);
-            FolderUtilities::SetHomeFolder(mesen_home);
-        }
-
-        // Create emulator instance
-        core->emulator = std::make_unique<Emulator>();
-        core->emulator->Initialize(false);
-
-        // Create and register audio device
-        core->audioDevice = std::make_unique<Mesen2AudioCaptureDevice>();
-        core->emulator->GetSoundMixer()->RegisterAudioDevice(core->audioDevice.get());
-
-        // Create and register video renderer
-        core->renderer = std::make_unique<Mesen2FrameCaptureRenderer>(core->emulator.get(), info.default_width,
-                                                                      info.default_height);
-
-        // Initialize video spec
-        core->video_spec.width = info.default_width;
-        core->video_spec.height = info.default_height;
-        core->video_spec.pixel_format = RpPixelFormat_Xrgb8888;
-        core->video_spec.fps = info.default_fps;
-        core->video_spec.visible_x = info.visible_x;
-        core->video_spec.visible_y = info.visible_y;
-        core->video_spec.visible_width = info.visible_width;
-        core->video_spec.visible_height = info.visible_height;
-
-        // Configure emulator settings
-        EmuSettings* settings = core->emulator->GetSettings();
-        settings->SetFlag(EmulationFlags::MaximumSpeed);
-
-        // Configure audio - set all channel volumes to 100 (default is 0 for some systems!)
-        // Note: Only NES, SMS, and CV have ChannelVolumes default to 0
-        //       SNES already defaults to 100, other systems don't have this config
-
-        // NES config - volumes default to 0
-        NesConfig nesConfig = settings->GetNesConfig();
-        for (int i = 0; i < 11; i++) {
-            nesConfig.ChannelVolumes[i] = 100;
-            nesConfig.ChannelPanning[i] = 0;
-        }
-        settings->SetNesConfig(nesConfig);
-
-        // SMS config - volumes default to 0
-        SmsConfig smsConfig = settings->GetSmsConfig();
-        for (int i = 0; i < 4; i++) {
-            smsConfig.ChannelVolumes[i] = 100;
-        }
-        settings->SetSmsConfig(smsConfig);
-
-        // ColecoVision config - volumes default to 0
-        CvConfig cvConfig = settings->GetCvConfig();
-        for (int i = 0; i < 4; i++) {
-            cvConfig.ChannelVolumes[i] = 100;
-        }
-        settings->SetCvConfig(cvConfig);
-
-        // GBA: Skip boot screen when BIOS is not available.
-        // Without a real BIOS, the CPU would execute zeroed memory at address 0
-        // and never jump to the ROM entry point, resulting in a black screen.
-        if (info.cpu_type == CpuType::Gba) {
-            string firmwarePath = FolderUtilities::CombinePath(FolderUtilities::GetFirmwareFolder(), "gba_bios.bin");
-            VirtualFile biosFile(firmwarePath);
-            if (!biosFile.IsValid() || biosFile.GetSize() != 0x4000) {
-                fl_log_info("GBA BIOS not found, enabling SkipBootScreen");
-                GbaConfig gbaConfig = settings->GetGbaConfig();
-                gbaConfig.SkipBootScreen = true;
-                settings->SetGbaConfig(gbaConfig);
-            }
-        }
-
-        fl_log_info("Mesen2 %s core created", log_name);
-    } catch (const std::exception& e) {
-        fl_log_error("Mesen2 %s core creation failed: %s", log_name, e.what());
-        return nullptr;
-    }
-
-    return core;
-}
-
-///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 inline void mesen2_destroy_core(Mesen2CoreBase* core, const char* log_name) {
     if (!core) {
         return;
     }
 
-    fl_log_info("Destroying Mesen2 %s core", log_name);
+    core->log.write(RP_LOG_INFO, "Destroying Mesen2 %s core", log_name);
 
     if (core->emulator) {
         core->inputProvider.reset();
@@ -536,44 +402,144 @@ inline void mesen2_destroy_core(Mesen2CoreBase* core, const char* log_name) {
         core->emulator.reset();
     }
 
-    core->state = RpEmuLifecycleState_Idle;
+    delete core;
+}
+
+inline RpCoreVideoSpec mesen2_default_video_spec(const Mesen2SystemInfo& info) {
+    RpCoreVideoSpec spec = {};
+    spec.width = info.default_width;
+    spec.height = info.default_height;
+    spec.pixel_format = RP_CORE_PIXEL_XRGB8888;
+    spec.fps = info.default_fps;
+    spec.visible_x = info.visible_x;
+    spec.visible_y = info.visible_y;
+    spec.visible_width = info.visible_width;
+    spec.visible_height = info.visible_height;
+    return spec;
+}
+
+inline void mesen2_configure_audio_and_ports(EmuSettings* settings) {
+    // NES, SMS, and ColecoVision default channel volumes to 0 in Mesen2.
+    // Plug in standard NES controllers on both ports (default is ControllerType::None).
+    NesConfig nesConfig = settings->GetNesConfig();
+    nesConfig.Port1.Type = ControllerType::NesController;
+    nesConfig.Port2.Type = ControllerType::NesController;
+    for (int i = 0; i < 11; i++) {
+        nesConfig.ChannelVolumes[i] = 100;
+        nesConfig.ChannelPanning[i] = 0;
+    }
+    settings->SetNesConfig(nesConfig);
+
+    SmsConfig smsConfig = settings->GetSmsConfig();
+    for (int i = 0; i < 4; i++) {
+        smsConfig.ChannelVolumes[i] = 100;
+    }
+    settings->SetSmsConfig(smsConfig);
+
+    CvConfig cvConfig = settings->GetCvConfig();
+    for (int i = 0; i < 4; i++) {
+        cvConfig.ChannelVolumes[i] = 100;
+    }
+    settings->SetCvConfig(cvConfig);
+}
+
+inline void mesen2_configure_gba_bios(EmuSettings* settings, const Mesen2Log& log) {
+    std::string firmwarePath = FolderUtilities::CombinePath(FolderUtilities::GetFirmwareFolder(), "gba_bios.bin");
+    VirtualFile biosFile(firmwarePath);
+    if (!biosFile.IsValid() || biosFile.GetSize() != 0x4000) {
+        log.write(RP_LOG_INFO, "GBA BIOS not found, enabling SkipBootScreen");
+        GbaConfig gbaConfig = settings->GetGbaConfig();
+        gbaConfig.SkipBootScreen = true;
+        settings->SetGbaConfig(gbaConfig);
+    }
+}
+
+inline void mesen2_set_home_folder() {
+    const char* home = getenv("HOME");
+    if (!home) {
+        return;
+    }
+    char mesen_home[512];
+    snprintf(mesen_home, sizeof(mesen_home), "%s/.replay2/system/mesen2", home);
+    FolderUtilities::SetHomeFolder(mesen_home);
+}
+
+inline Mesen2CoreBase* mesen2_create_core(const RpHost* host, const Mesen2SystemInfo& info, const char* log_name) {
+    Mesen2Log log = Mesen2Log::from_host(host);
+    log.write(RP_LOG_INFO, "Creating Mesen2 %s core", log_name);
+
+    Mesen2CoreBase* core = new (std::nothrow) Mesen2CoreBase();
+    if (!core) {
+        log.write(RP_LOG_ERROR, "Mesen2 %s core allocation failed", log_name);
+        return nullptr;
+    }
+    core->log = log;
+    core->cpu_type = info.cpu_type;
+    core->video_spec = mesen2_default_video_spec(info);
+
+    try {
+        mesen2_set_home_folder();
+
+        core->emulator = std::make_unique<Emulator>();
+        core->emulator->Initialize(false);
+
+        core->audioDevice = std::make_unique<Mesen2AudioCaptureDevice>();
+        core->emulator->GetSoundMixer()->RegisterAudioDevice(core->audioDevice.get());
+
+        core->renderer = std::make_unique<Mesen2FrameCaptureRenderer>(core->emulator.get(), info.default_width,
+                                                                      info.default_height);
+
+        EmuSettings* settings = core->emulator->GetSettings();
+        mesen2_configure_audio_and_ports(settings);
+        if (info.cpu_type == CpuType::Gba) {
+            mesen2_configure_gba_bios(settings, log);
+        }
+
+        log.write(RP_LOG_INFO, "Mesen2 %s core created", log_name);
+    } catch (const std::exception& e) {
+        log.write(RP_LOG_ERROR, "Mesen2 %s core creation failed: %s", log_name, e.what());
+        mesen2_destroy_core(core, log_name);
+        return nullptr;
+    }
+
+    return core;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-inline bool mesen2_mount_media(Mesen2CoreBase* core, const char* path) {
-    if (!core || !core->emulator) {
-        fl_log_error("Invalid core instance");
+inline bool mesen2_mount_media(Mesen2CoreBase* core, RpStrView path) {
+    if (!core) {
+        return false;
+    }
+    if (!path.ptr || path.len == 0) {
+        core->log.write(RP_LOG_ERROR, "Empty ROM path");
         return false;
     }
 
-    fl_log_info("Loading ROM: %s", path);
+    std::string rom_path(path.ptr, (size_t)path.len);
+    core->log.write(RP_LOG_INFO, "Loading ROM: %s", rom_path.c_str());
 
     try {
-        VirtualFile romFile(path);
+        VirtualFile romFile(rom_path);
         VirtualFile patchFile;
-        bool success = core->emulator->LoadRom(romFile, patchFile);
-
-        if (success) {
-            core->state = RpEmuLifecycleState_Running;
-            core->rom_path = string_copy(core->arena, string_from_cstr(path));
-
-            // Create input provider for this console type
-            ConsoleType consoleType = core->emulator->GetConsoleType();
-            core->inputProvider = std::make_unique<Mesen2InputProvider>(core->emulator.get(), consoleType);
-
-            // Update FPS based on loaded ROM's region
-            TimingInfo timing = core->emulator->GetTimingInfo(core->cpu_type);
-            core->video_spec.fps = (float)timing.Fps;
-
-            fl_log_info("ROM loaded: FPS=%.2f, type=%d", timing.Fps, (int)consoleType);
-            return true;
+        if (!core->emulator->LoadRom(romFile, patchFile)) {
+            core->log.write(RP_LOG_ERROR, "Failed to load ROM");
+            return false;
         }
 
-        fl_log_error("Failed to load ROM");
-        return false;
+        core->state = RP_CORE_STATE_RUNNING;
+        core->rom_path = std::move(rom_path);
+
+        ConsoleType consoleType = core->emulator->GetConsoleType();
+        core->inputProvider = std::make_unique<Mesen2InputProvider>(core->emulator.get(), consoleType);
+
+        TimingInfo timing = core->emulator->GetTimingInfo(core->cpu_type);
+        core->video_spec.fps = (float)timing.Fps;
+
+        core->log.write(RP_LOG_INFO, "ROM loaded: FPS=%.2f, type=%d", timing.Fps, (int)consoleType);
+        return true;
     } catch (const std::exception& e) {
-        fl_log_error("Failed to load ROM: %s", e.what());
+        core->log.write(RP_LOG_ERROR, "Failed to load ROM: %s", e.what());
         return false;
     }
 }
@@ -581,88 +547,93 @@ inline bool mesen2_mount_media(Mesen2CoreBase* core, const char* path) {
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 inline void mesen2_unmount_media(Mesen2CoreBase* core) {
-    if (!core || !core->emulator) {
+    if (!core) {
         return;
     }
 
     core->inputProvider.reset();
     core->emulator->Stop(false);
-    core->state = RpEmuLifecycleState_Idle;
-    core->rom_path = {};
+    core->state = RP_CORE_STATE_IDLE;
+    core->rom_path.clear();
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-inline void mesen2_run_frame(Mesen2CoreBase* core, RpEmuFrameContext* ctx) {
-    if (!core || !core->emulator || core->state != RpEmuLifecycleState_Running) {
+inline void mesen2_capture_video(Mesen2CoreBase* core, RpCoreFrameContext* ctx) {
+    ctx->video_buffer = core->renderer->SwapAndGetFrameBuffer();
+    uint32_t w = core->renderer->GetFrameWidth();
+    uint32_t h = core->renderer->GetFrameHeight();
+    ctx->video_width = w;
+    ctx->video_height = h;
+    ctx->video_pitch = w * (uint32_t)sizeof(uint32_t);
+
+    if (w != core->video_spec.width || h != core->video_spec.height) {
+        core->video_spec.width = w;
+        core->video_spec.height = h;
+        core->video_spec.visible_x = 0;
+        core->video_spec.visible_y = 0;
+        core->video_spec.visible_width = w;
+        core->video_spec.visible_height = h;
+    }
+}
+
+inline void mesen2_capture_audio(Mesen2CoreBase* core, RpCoreFrameContext* ctx) {
+    core->audioDevice->SwapBuffers();
+    ctx->audio_buffer = core->audioDevice->GetAudioBuffer();
+    ctx->audio_frames = core->audioDevice->GetAudioFrameCount();
+}
+
+inline void mesen2_run_frame(Mesen2CoreBase* core, RpCoreFrameContext* ctx) {
+    if (!core || !ctx) {
         return;
     }
-
-    // Update input state for this frame
+    if (core->state != RP_CORE_STATE_RUNNING) {
+        return;
+    }
     if (core->inputProvider && ctx->input) {
         core->inputProvider->SetInputState(ctx->input);
     }
-
-    // Capture the latest frame from Mesen2's rendering thread
-    if (core->renderer) {
-        ctx->video_buffer = core->renderer->SwapAndGetFrameBuffer();
-        ctx->video_pitch = core->renderer->GetFrameWidth() * sizeof(uint32_t);
-        ctx->video_width = core->renderer->GetFrameWidth();
-        ctx->video_height = core->renderer->GetFrameHeight();
-
-        // Update video spec if resolution changed (hi-res modes, etc.)
-        if (core->renderer->GetFrameWidth() != core->video_spec.width
-            || core->renderer->GetFrameHeight() != core->video_spec.height) {
-            core->video_spec.width = core->renderer->GetFrameWidth();
-            core->video_spec.height = core->renderer->GetFrameHeight();
-            core->video_spec.visible_width = core->video_spec.width;
-            core->video_spec.visible_height = core->video_spec.height;
-        }
-    }
-
-    // Capture audio samples from this frame
-    if (core->audioDevice) {
-        // Swap audio buffers to get the samples accumulated during this frame
-        // Note: We call SwapBuffers() explicitly here, NOT ProcessEndOfFrame() which is
-        // called by SoundMixer after every PlayBuffer() call (and would clear our data)
-        core->audioDevice->SwapBuffers();
-        ctx->audio_buffer = core->audioDevice->GetAudioBuffer();
-        ctx->audio_frames = core->audioDevice->GetAudioFrameCount();
-    } else {
-        ctx->audio_buffer = nullptr;
-        ctx->audio_frames = 0;
-    }
+    mesen2_capture_video(core, ctx);
+    mesen2_capture_audio(core, ctx);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 inline void mesen2_reset(Mesen2CoreBase* core) {
-    if (core && core->emulator) {
-        fl_log_info("Soft reset");
-        core->emulator->Reset();
+    if (!core) {
+        return;
     }
+    core->log.write(RP_LOG_INFO, "Soft reset");
+    core->emulator->Reset();
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 inline void mesen2_hard_reset(Mesen2CoreBase* core) {
-    if (core && core->emulator) {
-        fl_log_info("Hard reset (power cycle)");
-        core->emulator->PowerCycle();
+    if (!core) {
+        return;
+    }
+    core->log.write(RP_LOG_INFO, "Hard reset (power cycle)");
+    // PowerCycle() replaces Mesen2's IConsole and its BaseControlManager, dropping registered input providers.
+    core->inputProvider.reset();
+    core->emulator->PowerCycle();
+    if (core->state == RP_CORE_STATE_RUNNING && core->emulator->GetConsole()) {
+        ConsoleType consoleType = core->emulator->GetConsoleType();
+        core->inputProvider = std::make_unique<Mesen2InputProvider>(core->emulator.get(), consoleType);
     }
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-inline void mesen2_get_video_spec(Mesen2CoreBase* core, RpVideoSpec* spec) {
-    if (core) {
+inline void mesen2_get_video_spec(Mesen2CoreBase* core, RpCoreVideoSpec* spec) {
+    if (core && spec) {
         *spec = core->video_spec;
     }
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-inline void mesen2_get_audio_spec(RpAudioSpec* spec) {
+inline void mesen2_get_audio_spec(RpCoreAudioSpec* spec) {
     if (spec) {
         spec->sample_rate = 48000;
         spec->channels = 2;
@@ -671,6 +642,6 @@ inline void mesen2_get_audio_spec(RpAudioSpec* spec) {
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-inline RpEmuLifecycleState mesen2_get_state(Mesen2CoreBase* core) {
-    return core ? core->state : RpEmuLifecycleState_Idle;
+inline uint32_t mesen2_get_state(Mesen2CoreBase* core) {
+    return core ? (uint32_t)core->state : (uint32_t)RP_CORE_STATE_IDLE;
 }
